@@ -1,0 +1,740 @@
+####################################################################################################
+# FILE 1: healing_paper_code.py  (data, effect statistics, baselines, CV, synthetic check, SHAP, figures)
+# Run order: healing_paper_code.py -> extended_analysis.py -> extended_figures.py (same folder)
+####################################################################################################
+
+"""
+=====================================================================================================
+Explainable Ensemble Machine Learning Prediction of the Self-Healing Efficiency of Asphalt Binders
+Modified with Hybrid Phase-Change Material Capsules  -  complete analysis code
+=====================================================================================================
+
+This single script reproduces every number, table and data-driven figure of the manuscript.
+
+Input
+    real_dataset_from_lab_master.xlsx  (sheet "Real_Data_145"; 145 specimens, of which 115 LASH
+    specimens carry a healing index). Only the 115 LASH specimens are used.
+
+Model inputs (six experimental design variables only; nothing measured during the test):
+    Binder (B0, B1, B3, B5, B7), Aging (unaged, RTFO, PAV), Moisture (dry, wet 1 h, wet 24 h),
+    Rest Temprature (25, 40, 50, 60 °C), Rest Period (1, 5, 15, 30 min), Damage Level (0.25, 0.5, 1.0)
+Target:
+    Healing index (fraction 0-1 in the file; modelled and reported in %)
+
+Sections
+    1. Configuration and data loading
+    2. Descriptive statistics and correlation matrix                       -> Fig. 4
+    3. Effect of each test variable on healing (matched tests, OLS-HC3)    -> Table 4, Fig. 11
+    4. Fold-wise synthetic data generator (Gaussian-copula bootstrap)
+    5. Cross-validation of ensemble models and baselines                   -> Tables 2, 3
+    6. Paired statistical tests, error distribution, outlier sensitivity   -> Sections 4.1, 4.4
+    7. SHAP interpretation                                                 -> Fig. 10
+    8. Figures of model performance                                        -> Figs. 7, 8, 9
+    (Figures 1, 2, 3, 5 and 6 are schematic diagrams and are not produced from data.)
+
+Software used for the published results
+    Python 3.13, pandas, numpy, scipy, statsmodels 0.15, scikit-learn 1.9.1, catboost 1.2.10,
+    lightgbm 4.7.0, xgboost 3.4.1, shap 0.52.0, matplotlib
+Run
+    python healing_paper_code.py            (about 10-15 min on a laptop; all results in ./outputs)
+=====================================================================================================
+"""
+import warnings
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+import statsmodels.formula.api as smf
+from catboost import CatBoostRegressor
+from lightgbm import LGBMRegressor
+from scipy import stats
+from scipy.stats import norm, rankdata, wilcoxon
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression, RidgeCV
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GroupKFold, StratifiedKFold
+from sklearn.preprocessing import OneHotEncoder
+from xgboost import XGBRegressor
+
+warnings.filterwarnings("ignore")
+
+# =====================================================================================================
+# 1. CONFIGURATION AND DATA LOADING
+# =====================================================================================================
+DATA_FILE = Path("D:/Doaa_Private/Eman paper/New DataSet/Revision/real_dataset_from_lab_master.xlsx")
+OUT = Path(__file__).parent / "outputs"
+OUT.mkdir(exist_ok=True)
+
+SEED = 42            # global random seed
+REPEATS = 5          # 5 x repeated ...
+FOLDS = 5            # ... 5-fold cross-validation
+SYN_RATIO = 20       # synthetic records per real training specimen (robustness check only)
+
+BIN, AGE, MOI = "Binder", "Aging", "Moisture"
+RT, RP, DL = "Rest Temprature", "Rest Period (min)", "Damage Level"
+CAT = [BIN, AGE, MOI, RT, RP, DL]                      # the six model inputs
+MODELS = ["RF", "CatBoost", "LightGBM", "XGBoost"]
+BASELINES = ["Training mean", "Binder mean", "Linear regression", "Ridge regression", "Ridge + B0×damage"]
+
+plt.rcParams.update({"font.family": "Times New Roman", "font.size": 10})
+COL = {"RF": "#2a78d6", "CatBoost": "#eb6a2b", "LightGBM": "#1aa391", "XGBoost": "#8a5cc9"}
+
+
+def load_data():
+    d = pd.read_excel(DATA_FILE, sheet_name="Real_Data_145")
+    d = d[d["Test_Type"] == "LASH"].reset_index(drop=True)          # 115 specimens with healing
+    d["Batch"] = d[BIN] + "|" + d[AGE] + "|" + d[MOI]                # used by the synthetic generator
+    d["HI"] = d["Healing"] * 100                                     # healing index in %
+    return d
+
+
+# =====================================================================================================
+# 2. DESCRIPTIVE STATISTICS AND CORRELATION MATRIX (Fig. 4)
+# =====================================================================================================
+def descriptive(d):
+    print("\n=== Dataset ===")
+    print("n =", len(d), "| healing index mean = %.1f%% SD = %.1f%%" % (d.HI.mean(), d.HI.std()))
+    for c in CAT:
+        vc = d[c].value_counts().sort_index()
+        print(f"{c:18s}", {k: f"{v} ({100 * v / len(d):.1f}%)" for k, v in vc.items()})
+
+    c = pd.DataFrame({
+        "HPCMC dosage": d[BIN].str[1].astype(int),
+        "Aging": d[AGE].map({"unaged": 0, "RTFO": 1, "PAV": 2}),
+        "Moisture": d[MOI].map({"dry": 0, "wet (1hr)": 1, "wet (24hr)": 2}),
+        "Rest period": d[RP], "Rest temperature": d[RT], "Damage level": d[DL], "Healing": d["Healing"]})
+    R = c.corr()
+    R.to_csv(OUT / "Fig04_correlation_matrix.csv")
+    fig, ax = plt.subplots(figsize=(6.2, 5.3))
+    im = ax.imshow(R, cmap="RdBu_r", vmin=-1, vmax=1)
+    ax.set_xticks(range(len(R))); ax.set_xticklabels(R.columns, rotation=40, ha="right")
+    ax.set_yticks(range(len(R))); ax.set_yticklabels(R.columns)
+    for i in range(len(R)):
+        for j in range(len(R)):
+            ax.text(j, i, f"{R.iat[i, j]:.2f}", ha="center", va="center", fontsize=9,
+                    color="w" if abs(R.iat[i, j]) > 0.6 else "k")
+    fig.colorbar(im, fraction=0.046, pad=0.04, label="Pearson r")
+    plt.tight_layout(); plt.savefig(OUT / "Fig04_correlation.png", dpi=300); plt.close()
+    print("\nCorrelation with healing:\n", R["Healing"].round(2).to_string())
+
+
+# =====================================================================================================
+# 3. EFFECT OF EACH TEST VARIABLE ON HEALING (Table 4, Fig. 11)
+#    (a) matched comparisons: each variable compared while the other variables are held constant
+#        (Kruskal-Wallis test), because the experimental design is not full-factorial;
+#    (b) adjusted effects: OLS of HI on all six factors with HC3 robust SE + Type-II ANOVA
+#        (descriptive, fitted to all specimens; not used for prediction).
+# =====================================================================================================
+MATCHED = [  # (label, variable, subset filter, description of the matched condition)
+    ("Binder (all LASH)", BIN, lambda h: h, "all LASH"),
+    ("Aging", AGE, lambda h: h[(h[MOI] == "dry") & (h[RT] == 25) & (h[RP] == 30)], "dry, 25 °C rest, 30 min"),
+    ("Rest period", RP, lambda h: h[(h[MOI] == "dry") & (h[RT] == 25)], "dry, 25 °C rest"),
+    ("Damage level", DL, lambda h: h[(h[MOI] == "dry") & (h[RT] == 25)], "dry, 25 °C rest"),
+    ("Rest temperature", RT, lambda h: h[(h[MOI] == "dry") & (h[RP] == 1) & (h[DL] == 1)], "dry, 1 min rest, 100% damage"),
+    ("Moisture", MOI, lambda h: h[(h[RT] == 25) & (h[RP] == 1)], "25 °C rest, 1 min"),
+]
+
+
+def effect_analysis(d):
+    rows = []
+    for label, var, f, cond in MATCHED:
+        x = f(d)
+        groups = [g.HI.values for _, g in x.groupby(var) if len(g) > 1]
+        p = stats.kruskal(*groups).pvalue if len(groups) > 1 else np.nan
+        for lev, g in x.groupby(var):
+            rows.append(dict(Variable=label, Condition=cond, Level=lev, n=len(g), Mean_HI=round(g.HI.mean(), 1),
+                             SD_HI=round(g.HI.std(), 1) if len(g) > 1 else np.nan, KruskalWallis_p=p))
+    matched = pd.DataFrame(rows)
+
+    h = d.rename(columns={RT: "RT", RP: "RP", DL: "DL"})
+    formula = ("HI ~ C(Binder, Treatment('B0')) + C(Aging, Treatment('unaged')) + "
+               "C(Moisture, Treatment('dry')) + C(RT) + C(RP) + C(DL)")
+    ols = smf.ols(formula, h).fit(cov_type="HC3")
+    coef = pd.DataFrame({"Coef_pp": ols.params, "SE_HC3": ols.bse, "p": ols.pvalues,
+                         "CI_low": ols.conf_int()[0], "CI_high": ols.conf_int()[1]}).round(4)
+    anova = sm.stats.anova_lm(smf.ols("HI ~ C(Binder)+C(Aging)+C(Moisture)+C(RT)+C(RP)+C(DL)", h).fit(), typ=2)
+    res_ss = anova.loc["Residual", "sum_sq"]
+    anova["partial_eta2"] = anova.sum_sq / (anova.sum_sq + res_ss)
+    anova.loc["Residual", "partial_eta2"] = np.nan
+
+    bxd = (d[(d[MOI] == "dry") & (d[RT] == 25)].pivot_table(index=BIN, columns=DL, values="HI", aggfunc="mean").round(1))
+    with pd.ExcelWriter(OUT / "Table4_effect_of_variables.xlsx") as w:
+        matched.to_excel(w, sheet_name="Matched_comparisons", index=False)
+        coef.to_excel(w, sheet_name="OLS_HC3_adjusted_effects")
+        anova.round(4).to_excel(w, sheet_name="TypeII_ANOVA")
+        bxd.to_excel(w, sheet_name="Binder_x_damage")
+    print("\n=== Effect of variables (OLS R² = %.3f) ===" % ols.rsquared)
+    print(anova.round(4).to_string())
+    figure11(d)
+
+
+def figure11(d):
+    fig, ax = plt.subplots(2, 3, figsize=(12, 7.2))
+
+    def bar(a, x, var, order, title):
+        g = x.groupby(var).HI.agg(["mean", "std", "count"]).reindex(order)
+        a.bar([str(o) for o in order], g["mean"], yerr=g["std"].fillna(0), capsize=4, color="#4C72B0", edgecolor="k")
+        for i, n in enumerate(g["count"]):
+            a.text(i, 3, f"n={int(n)}", ha="center", color="w", fontsize=8)
+        a.set_title(title, fontsize=10); a.set_ylim(0, 110); a.set_ylabel("Healing index (%)")
+
+    bar(ax[0, 0], d, BIN, ["B0", "B1", "B3", "B5", "B7"], "(a) Binder (all LASH)")
+    bar(ax[0, 1], d[(d[MOI] == "dry") & (d[RT] == 25) & (d[RP] == 30)], AGE, ["unaged", "RTFO", "PAV"],
+        "(b) Aging (dry, 25 °C, 30 min rest)")
+    x = d[(d[MOI] == "dry") & (d[RT] == 25)]
+    for dl, mk in zip([0.25, 0.5, 1.0], ["o", "s", "^"]):
+        g = x[x[DL] == dl].groupby(RP).HI.mean()
+        ax[0, 2].plot(g.index, g.values, marker=mk, label=f"{int(dl * 100)}% damage")
+    ax[0, 2].set_xticks([1, 5, 15, 30]); ax[0, 2].set_xlabel("Rest period (min)"); ax[0, 2].set_ylim(40, 100)
+    ax[0, 2].set_ylabel("Mean healing index (%)"); ax[0, 2].legend(fontsize=8)
+    ax[0, 2].set_title("(c) Rest period × damage level (dry, 25 °C)", fontsize=10)
+    bar(ax[1, 0], d[(d[MOI] == "dry") & (d[RP] == 1) & (d[DL] == 1)], RT, [25, 40, 50, 60],
+        "(d) Rest temperature (dry, 1 min, 100% damage)")
+    ax[1, 0].set_xlabel("Rest temperature (°C)")
+    bar(ax[1, 1], d[(d[RT] == 25) & (d[RP] == 1)], MOI, ["dry", "wet (1hr)", "wet (24hr)"], "(e) Moisture (25 °C, 1 min rest)")
+    for k, (dl, c) in enumerate(zip([0.25, 0.5, 1.0], ["#2a78d6", "#1aa391", "#eb6a2b"])):
+        g = x[x[DL] == dl].groupby(BIN).HI.mean().reindex(["B0", "B1", "B3", "B5", "B7"])
+        ax[1, 2].bar(np.arange(5) + (k - 1) * 0.27, g.values, width=0.27, color=c, edgecolor="k", lw=0.5,
+                     label=f"{int(dl * 100)}% damage")
+    ax[1, 2].set_xticks(range(5)); ax[1, 2].set_xticklabels(["B0", "B1", "B3", "B5", "B7"]); ax[1, 2].set_ylim(0, 110)
+    ax[1, 2].set_ylabel("Mean healing index (%)"); ax[1, 2].legend(fontsize=8, loc="upper left", framealpha=1)
+    ax[1, 2].set_title("(f) Binder × damage level (dry, 25 °C rest)", fontsize=10)
+    plt.tight_layout(); plt.savefig(OUT / "Fig11_effect_of_variables.png", dpi=300); plt.close()
+
+
+# =====================================================================================================
+# 4. FOLD-WISE SYNTHETIC DATA GENERATOR (design-anchored Gaussian-copula perturbation bootstrap)
+#    Fitted on the training specimens of each fold ONLY (no test leakage); used as a robustness check.
+#      - continuous variables are rank-transformed to normal scores; their correlation matrix is
+#        Cholesky-factorised;
+#      - a training specimen ("anchor") is drawn; its design factors are kept, its normal-score vector
+#        is perturbed by h * L @ eps, and mapped back through the empirical marginals;
+#      - records failing physical screening are rejected (Nf5% <= Nf2.5%, 0 <= healing <= 1).
+#    Only the design factors and the healing index of the synthetic records are used by the models.
+# =====================================================================================================
+DESIGN = [BIN, AGE, MOI, RT, RP, DL, "Batch", "Test_Type"]
+CONT = ["G*", "δ", "α", "Damage at failure", "log10_Fatigue_2.5%", "log10_Fatigue_5%", "Healing"]
+
+
+class CopulaGenerator:
+    def __init__(self, bandwidth=0.2, seed=0):
+        self.h = bandwidth
+        self.rng = np.random.default_rng(seed)
+
+    def fit(self, train):
+        self.d = train.reset_index(drop=True)
+        X = self.d[CONT].astype(float).to_numpy().copy()
+        X[:, 0] = np.log10(X[:, 0])                                    # log10 G*
+        n = len(X)
+        self.Z = norm.ppf((np.apply_along_axis(rankdata, 0, X) - 0.5) / n)
+        Rm = np.corrcoef(self.Z, rowvar=False) + 1e-6 * np.eye(X.shape[1])
+        self.L = np.linalg.cholesky(Rm)
+        self.sorted = np.sort(X, axis=0)
+        return self
+
+    def sample(self, ratio):
+        n_out, out, tries = int(round(ratio * len(self.d))), [], 0
+        n = len(self.d); grid = (np.arange(n) + 0.5) / n
+        while sum(len(o) for o in out) < n_out and tries < 50:
+            m = int(1.5 * (n_out - sum(len(o) for o in out))) + 10
+            idx = self.rng.integers(0, n, m)
+            Znew = self.Z[idx] + self.h * self.rng.standard_normal((m, self.Z.shape[1])) @ self.L.T
+            U = norm.cdf(Znew)
+            Xnew = np.column_stack([np.interp(U[:, j], grid, self.sorted[:, j]) for j in range(U.shape[1])])
+            ok = (Xnew[:, 5] <= Xnew[:, 4]) & (Xnew[:, 6] >= 0) & (Xnew[:, 6] <= 1)
+            rec = self.d.iloc[idx[ok]][DESIGN].reset_index(drop=True)
+            vals = pd.DataFrame(Xnew[ok], columns=CONT)
+            vals["G*"] = 10 ** vals["G*"]
+            out.append(pd.concat([rec, vals], axis=1)); tries += 1
+        s = pd.concat(out, ignore_index=True).iloc[:n_out]
+        s["HI"] = s["Healing"] * 100
+        return s
+
+
+# =====================================================================================================
+# 5. CROSS-VALIDATION OF ENSEMBLE MODELS AND BASELINES (Tables 2 and 3)
+#    - 5 x repeated 5-fold CV stratified by binder (specimen-level), or
+#    - condition-grouped CV: all replicates of one test condition (six-factor combination) in the
+#      same fold, so every validation fold contains only unseen conditions.
+#    - one-hot encoder fitted on the training fold only; default hyper-parameters; seed 42.
+# =====================================================================================================
+def make_model(name):
+    if name == "RF":
+        return RandomForestRegressor(random_state=SEED, n_jobs=-1)
+    if name == "CatBoost":
+        return CatBoostRegressor(loss_function="RMSE", verbose=0, random_seed=SEED, thread_count=-1)
+    if name == "LightGBM":
+        return LGBMRegressor(random_state=SEED, verbose=-1)
+    if name == "XGBoost":
+        return XGBRegressor(random_state=SEED, n_jobs=-1)
+    raise ValueError(name)
+
+
+def metrics(y, p):
+    return dict(R2=r2_score(y, p), RMSE=np.sqrt(mean_squared_error(y, p)), MAE=mean_absolute_error(y, p))
+
+
+def splits(d, repeat, grouped):
+    if grouped:
+        cond = pd.factorize(d[CAT].astype(str).agg("|".join, axis=1))[0]
+        perm = np.random.default_rng(SEED + repeat).permutation(cond.max() + 1)
+        return GroupKFold(FOLDS).split(d, groups=perm[cond])
+    return StratifiedKFold(FOLDS, shuffle=True, random_state=SEED + repeat).split(d, d[BIN])
+
+
+def encode(tr, te, interaction=False):
+    A, B = tr[CAT].astype(str).copy(), te[CAT].astype(str).copy()
+    if interaction:                                                   # B0 x damage-level term
+        A["BxD"] = A[BIN].eq("B0").astype(str) + "|" + A[DL]
+        B["BxD"] = B[BIN].eq("B0").astype(str) + "|" + B[DL]
+    enc = OneHotEncoder(handle_unknown="ignore", sparse_output=False).fit(A)
+    return enc.transform(A), enc.transform(B)
+
+
+def predict_all(tr, te, with_baselines=True):
+    Xtr, Xte = encode(tr, te)
+    y = tr.HI.to_numpy(float)
+    preds = {k: make_model(k).fit(Xtr, y).predict(Xte) for k in MODELS}
+    if with_baselines:
+        XItr, XIte = encode(tr, te, interaction=True)
+        alphas = np.logspace(-3, 3, 25)
+        preds["Training mean"] = np.full(len(te), y.mean())
+        preds["Binder mean"] = te[BIN].map(pd.Series(y).groupby(tr[BIN].values).mean()).fillna(y.mean()).to_numpy()
+        preds["Linear regression"] = LinearRegression().fit(Xtr, y).predict(Xte)
+        preds["Ridge regression"] = RidgeCV(alphas=alphas).fit(Xtr, y).predict(Xte)
+        preds["Ridge + B0×damage"] = RidgeCV(alphas=alphas).fit(XItr, y).predict(XIte)
+    return preds
+
+
+def run_cv(d, setting, grouped=False, synthetic=False, with_baselines=True):
+    rows, oof = [], []
+    for r in range(REPEATS):
+        for f, (itr, ite) in enumerate(splits(d, r, grouped)):
+            tr, te = d.iloc[itr], d.iloc[ite]
+            if synthetic:
+                syn = CopulaGenerator(0.2, seed=SEED + 100 * r + f).fit(tr).sample(SYN_RATIO)
+                tr = pd.concat([tr, syn], ignore_index=True)
+            for k, p in predict_all(tr, te, with_baselines and not synthetic).items():
+                rows.append(dict(Setting=setting, Model=k, Repeat=r, Fold=f, **metrics(te.HI.to_numpy(), p)))
+                oof.append(pd.DataFrame(dict(Setting=setting, Model=k, Repeat=r, idx=te.index,
+                                             true=te.HI.to_numpy(), pred=p)))
+    return pd.DataFrame(rows), pd.concat(oof, ignore_index=True)
+
+
+def summarize(res):
+    g = res.groupby(["Setting", "Model"])[["R2", "RMSE", "MAE"]]
+    return g.mean().add_suffix("_mean").join(g.std().add_suffix("_StD")).round(3).reset_index()
+
+
+# =====================================================================================================
+# 6. PAIRED TESTS, ERROR DISTRIBUTION AND OUTLIER SENSITIVITY (Sections 4.1 and 4.4)
+# =====================================================================================================
+def paired_tests(res):
+    rows = []
+
+    def r2(setting, model):
+        return res[(res.Setting == setting) & (res.Model == model)].sort_values(["Repeat", "Fold"]).R2.to_numpy()
+
+    for s in ["Specimen-level CV, real specimens", "Condition-grouped CV, real specimens"]:
+        for other in [m for m in MODELS + BASELINES if m != "CatBoost"]:
+            a, b = r2(s, "CatBoost"), r2(s, other)
+            rows.append(dict(Comparison=f"CatBoost vs {other}", Setting=s, dR2=(a - b).mean(), p_Wilcoxon=wilcoxon(a, b).pvalue))
+    for real, syn in [("Specimen-level CV, real specimens", "Specimen-level CV, fold-wise synthetic"),
+                      ("Condition-grouped CV, real specimens", "Condition-grouped CV, fold-wise synthetic")]:
+        for m in MODELS:
+            a, b = r2(syn, m), r2(real, m)
+            rows.append(dict(Comparison=f"{m}: synthetic vs real only", Setting=real, dR2=(a - b).mean(),
+                             p_Wilcoxon=wilcoxon(a, b).pvalue))
+    return pd.DataFrame(rows).round(4)
+
+
+def error_distribution(oof, d):
+    o = oof[(oof.Setting == "Specimen-level CV, real specimens") & (oof.Model == "CatBoost")]
+    e = (o.true - o.pred).abs()
+    b0 = d.loc[o.idx, BIN].eq("B0").values
+    return pd.DataFrame([dict(median=e.median(), p90=e.quantile(0.9), within_10pp=(e <= 10).mean(),
+                              within_5pp=(e <= 5).mean(), p90_B0=e[b0].quantile(0.9), p90_modified=e[~b0].quantile(0.9))]).round(3)
+
+
+# =====================================================================================================
+# 7. SHAP INTERPRETATION (Fig. 10) - TreeSHAP for CatBoost and RF fitted to all 115 specimens
+# =====================================================================================================
+def shap_analysis(d):
+    import shap
+    enc = OneHotEncoder(sparse_output=False)
+    X = enc.fit_transform(d[CAT].astype(str))
+    names = list(enc.get_feature_names_out(CAT))
+    pretty = [n.replace("Rest Temprature_", "Rest temperature = ").replace("Rest Period (min)_", "Rest period = ")
+               .replace("Damage Level_", "Damage level = ").replace("Binder_", "Binder = ").replace("Aging_", "Aging = ")
+               .replace("Moisture_", "Moisture = ") for n in names]
+    sv = {k: shap.TreeExplainer(make_model(k).fit(X, d.HI.to_numpy())).shap_values(X) for k in ["CatBoost", "RF"]}
+    variable = [n.rsplit("_", 1)[0] for n in names]
+    share = pd.DataFrame({k: pd.Series(np.abs(v).mean(0), index=variable).groupby(level=0).sum() for k, v in sv.items()})
+    share = (100 * share / share.sum()).rename(index={RT: "Rest temperature", RP: "Rest period", DL: "Damage level"})
+    share = share.sort_values("CatBoost")
+    share.round(1).to_csv(OUT / "Fig10_SHAP_importance_share.csv")
+    print("\n=== SHAP importance share (%) ===\n", share.round(1).to_string())
+
+    fig = plt.figure(figsize=(14, 6))
+    plt.subplot(1, 2, 1)
+    shap.summary_plot(sv["CatBoost"], X, feature_names=pretty, max_display=12, show=False, plot_size=None)
+    plt.title("(a) CatBoost – SHAP summary (healing efficiency)", fontsize=11)
+    ax = plt.subplot(1, 2, 2); y = np.arange(len(share))
+    ax.barh(y + 0.18, share["CatBoost"], 0.36, color=COL["CatBoost"], label="CatBoost")
+    ax.barh(y - 0.18, share["RF"], 0.36, color=COL["RF"], label="RF")
+    ax.set_yticks(y); ax.set_yticklabels(share.index); ax.set_xlabel("Share of total mean |SHAP| (%)")
+    ax.set_title("(b) Relative importance of each variable (levels summed)", fontsize=11); ax.legend(loc="lower right")
+    plt.tight_layout(); plt.savefig(OUT / "Fig10_SHAP.png", dpi=250); plt.close()
+
+
+# =====================================================================================================
+# 8. FIGURES OF MODEL PERFORMANCE (Figs. 7, 8, 9)
+# =====================================================================================================
+def performance_figures(res, oof):
+    s = "Specimen-level CV, real specimens"
+    r = res[(res.Setting == s) & res.Model.isin(MODELS)]
+    fig, axs = plt.subplots(1, 3, figsize=(12, 3.6))
+    for j, (met, lab) in enumerate([("R2", "R²"), ("RMSE", "RMSE (%)"), ("MAE", "MAE (%)")]):
+        g = r.groupby("Model")[met].agg(["mean", "std"]).reindex(MODELS)
+        axs[j].bar(MODELS, g["mean"], yerr=g["std"], capsize=4, color=[COL[k] for k in MODELS], edgecolor="k", lw=0.6)
+        for k, (mu, sd) in enumerate(zip(g["mean"], g["std"])):
+            axs[j].text(k, mu + sd, f"{mu:.3f}", ha="center", va="bottom", fontsize=8)
+        axs[j].set_ylabel(lab); axs[j].set_title(f"({'abc'[j]}) {lab.split(' (')[0]}", fontsize=10)
+        axs[j].set_ylim(0, 1.1 if met == "R2" else (g["mean"] + g["std"]).max() * 1.2)
+    plt.tight_layout(); plt.savefig(OUT / "Fig07_metrics.png", dpi=300); plt.close()
+
+    o = oof[(oof.Setting == s) & (oof.Repeat == 0)]            # out-of-fold predictions, first repetition
+    for kind in ("pred", "resid"):
+        fig, axs = plt.subplots(2, 2, figsize=(8.4, 8))
+        for k, m in enumerate(MODELS):
+            a = axs.flat[k]; x = o[o.Model == m]; y, p = x.true, x.pred
+            if kind == "pred":
+                a.scatter(y, p, s=18, color=COL[m], alpha=0.8, edgecolor="k", lw=0.3)
+                a.plot([-5, 105], [-5, 105], "k--", lw=1); a.set_xlim(-5, 105); a.set_ylim(-5, 105)
+                a.text(0.04, 0.95, f"R² = {r2_score(y, p):.3f}\nn = {len(y)} (out-of-fold)", transform=a.transAxes, va="top")
+                a.set_xlabel("Measured healing efficiency (%)"); a.set_ylabel("Predicted healing efficiency (%)")
+            else:
+                e = y - p
+                a.scatter(p, e, s=18, color=COL[m], alpha=0.8, edgecolor="k", lw=0.3); a.axhline(0, color="k", ls="--", lw=1)
+                a.text(0.04, 0.06, f"mean = {e.mean():.2f}\nSD = {e.std():.2f}\nmax|e| = {e.abs().max():.1f}",
+                       transform=a.transAxes, va="bottom")
+                a.set_xlabel("Predicted healing efficiency (%)"); a.set_ylabel("Residual (%)")
+            a.set_title(f"({'abcd'[k]}) {m}", fontsize=10)
+        plt.tight_layout(); plt.savefig(OUT / ("Fig08_measured_vs_predicted.png" if kind == "pred" else "Fig09_residuals.png"), dpi=300)
+        plt.close()
+
+
+# =====================================================================================================
+# MAIN
+# =====================================================================================================
+if __name__ == "__main__":
+    d = load_data()
+    descriptive(d)                                       # Section 3.3.1, Fig. 4
+    effect_analysis(d)                                   # Section 4.5, Table 4, Fig. 11
+
+    runs = [run_cv(d, "Specimen-level CV, real specimens"),                                   # main results
+            run_cv(d, "Condition-grouped CV, real specimens", grouped=True),                    # unseen conditions
+            run_cv(d, "Specimen-level CV, fold-wise synthetic", synthetic=True),                # augmentation
+            run_cv(d, "Condition-grouped CV, fold-wise synthetic", grouped=True, synthetic=True),
+            run_cv(d[d.HI > 0].reset_index(drop=True), "Specimen-level CV, without HI = 0% specimen")]
+    res = pd.concat([r[0] for r in runs], ignore_index=True)
+    oof = pd.concat([r[1] for r in runs], ignore_index=True)
+
+    summary, tests, errors = summarize(res), paired_tests(res), error_distribution(oof, d)
+    with pd.ExcelWriter(OUT / "Tables2_3_model_results.xlsx") as w:
+        summary.to_excel(w, sheet_name="Summary_mean_StD", index=False)
+        tests.to_excel(w, sheet_name="Paired_Wilcoxon_tests", index=False)
+        errors.to_excel(w, sheet_name="CatBoost_error_distribution", index=False)
+        res.to_excel(w, sheet_name="Per_fold_metrics", index=False)
+    print("\n=== Model performance (mean over 25 folds) ===\n", summary.to_string(index=False))
+    print("\n=== Paired tests ===\n", tests.to_string(index=False))
+    print("\n=== CatBoost absolute-error distribution (pp) ===\n", errors.to_string(index=False))
+
+    performance_figures(res, oof)                        # Figs. 7-9
+    shap_analysis(d)                                     # Fig. 10
+    print("\nAll outputs written to", OUT)
+
+
+####################################################################################################
+# FILE 2: extended_analysis.py  (nested CV, SVR, GPR, learning curves, noise ceiling, y-randomization)
+####################################################################################################
+
+"""
+=====================================================================================================
+Extended analysis requested for submission to Machine Learning with Applications
+    A. Nested cross-validation with hyper-parameter tuning (outer 5 x 5-fold, inner 3-fold randomized
+       search) for RF, CatBoost, LightGBM, XGBoost, SVR and Gaussian Process Regression (GPR).
+       The outer splits are identical to those in healing_paper_code.py, so default and tuned results
+       are directly comparable (paired Wilcoxon tests).
+    B. Additional model families: SVR (RBF kernel) and GPR (constant x RBF + white-noise kernel with
+       hyper-parameters fitted by marginal likelihood inside each training fold).
+    C. Dataset-size analysis:
+       C1 learning curves (training fraction 30-100% of each outer training fold, same test folds);
+       C2 replicate-based noise ceiling (best R² achievable given the scatter between replicates);
+       C3 y-randomization (permutation) test of CatBoost;
+       C4 95% confidence intervals of the cross-validated R² (t-interval over the 25 folds).
+Requires healing_paper_code.py in the same folder.  Run: python extended_analysis.py
+=====================================================================================================
+"""
+import time
+import warnings
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+from scipy.stats import loguniform, randint, uniform, wilcoxon
+from sklearn.gaussian_process import GaussianProcessRegressor
+from sklearn.gaussian_process.kernels import RBF, ConstantKernel, WhiteKernel
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.svm import SVR
+
+from healing_paper_code import (BIN, CAT, MODELS, OUT, REPEATS, SEED, encode, load_data, make_model, metrics,
+                                splits)
+from catboost import CatBoostRegressor
+from lightgbm import LGBMRegressor
+from sklearn.ensemble import RandomForestRegressor
+from xgboost import XGBRegressor
+
+warnings.filterwarnings("ignore")
+N_ITER = 20          # random-search candidates per model and outer fold
+INNER = 3            # inner folds
+
+# ---------------------------------------------------------------- search spaces
+SPACE = {
+    "RF": (RandomForestRegressor(random_state=SEED, n_jobs=1),
+           dict(n_estimators=randint(100, 600), max_depth=[None, 4, 6, 8, 12], min_samples_leaf=randint(1, 6),
+                max_features=[1.0, 0.7, 0.5, "sqrt"])),
+    "CatBoost": (CatBoostRegressor(loss_function="RMSE", verbose=0, random_seed=SEED, thread_count=1),
+                 dict(iterations=[300, 600, 1000], depth=randint(3, 8), learning_rate=loguniform(0.01, 0.2),
+                      l2_leaf_reg=loguniform(1, 10))),
+    "LightGBM": (LGBMRegressor(random_state=SEED, verbose=-1, n_jobs=1),
+                 dict(n_estimators=randint(100, 800), learning_rate=loguniform(0.01, 0.2), num_leaves=randint(4, 32),
+                      min_child_samples=randint(2, 15), reg_lambda=loguniform(1e-3, 10), subsample=uniform(0.6, 0.4),
+                      subsample_freq=[1], colsample_bytree=uniform(0.6, 0.4))),
+    "XGBoost": (XGBRegressor(random_state=SEED, n_jobs=1),
+                dict(n_estimators=randint(100, 800), learning_rate=loguniform(0.01, 0.2), max_depth=randint(2, 8),
+                     min_child_weight=loguniform(0.5, 10), reg_lambda=loguniform(1e-2, 10), subsample=uniform(0.6, 0.4),
+                     colsample_bytree=uniform(0.6, 0.4))),
+    "SVR": (SVR(kernel="rbf"),
+            dict(C=loguniform(1, 1000), gamma=loguniform(1e-3, 1), epsilon=loguniform(0.1, 10))),
+}
+
+
+def gpr():
+    kernel = ConstantKernel(1.0, (1e-2, 1e3)) * RBF(1.0, (1e-2, 1e2)) + WhiteKernel(1.0, (1e-5, 1e1))
+    return GaussianProcessRegressor(kernel=kernel, normalize_y=True, n_restarts_optimizer=5, random_state=SEED)
+
+
+def tuned_predictions(tr, te):
+    """Inner randomized search on the training fold only, then refit and predict the outer test fold."""
+    Xtr, Xte = encode(tr, te)
+    y = tr.HI.to_numpy(float)
+    inner = list(StratifiedKFold(INNER, shuffle=True, random_state=SEED).split(Xtr, tr[BIN]))
+    preds, params = {}, {}
+    for name, (est, space) in SPACE.items():
+        rs = RandomizedSearchCV(est, space, n_iter=N_ITER, cv=inner, scoring="neg_mean_squared_error",
+                                random_state=SEED, n_jobs=-1, refit=True).fit(Xtr, y)
+        preds[name + " (tuned)"] = rs.predict(Xte); params[name] = rs.best_params_
+    preds["SVR (default)"] = SVR(kernel="rbf").fit(Xtr, y).predict(Xte)
+    preds["GPR"] = gpr().fit(Xtr, y).predict(Xte)                    # kernel fitted by marginal likelihood
+    return preds, params
+
+
+def run_nested(d, setting, grouped):
+    rows, oof, chosen = [], [], []
+    for r in range(REPEATS):
+        for f, (itr, ite) in enumerate(splits(d, r, grouped)):
+            t0 = time.time()
+            tr, te = d.iloc[itr], d.iloc[ite]
+            preds, params = tuned_predictions(tr, te)
+            Xtr, Xte = encode(tr, te)
+            for k in MODELS:                                            # default models on the same folds
+                preds[k + " (default)"] = make_model(k).fit(Xtr, tr.HI.to_numpy()).predict(Xte)
+            for k, p in preds.items():
+                rows.append(dict(Setting=setting, Model=k, Repeat=r, Fold=f, **metrics(te.HI.to_numpy(), p)))
+                oof.append(pd.DataFrame(dict(Setting=setting, Model=k, Repeat=r, idx=te.index, true=te.HI.to_numpy(), pred=p)))
+            for k, v in params.items():
+                chosen.append(dict(Setting=setting, Model=k, Repeat=r, Fold=f, **{p_: str(x) for p_, x in v.items()}))
+            print(f"{setting} repeat {r} fold {f}: {time.time() - t0:.0f} s", flush=True)
+    return pd.DataFrame(rows), pd.concat(oof, ignore_index=True), pd.DataFrame(chosen)
+
+
+# ---------------------------------------------------------------- C. dataset-size analyses
+def learning_curve(d, fractions=(0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)):
+    rows = []
+    for r in range(REPEATS):
+        for f, (itr, ite) in enumerate(splits(d, r, False)):
+            tr_full, te = d.iloc[itr], d.iloc[ite]
+            for frac in fractions:
+                if frac < 1:
+                    rng = np.random.default_rng(SEED + 100 * r + f)
+                    idx = np.concatenate([rng.choice(g.index, max(1, int(round(frac * len(g)))), replace=False)
+                                          for _, g in tr_full.groupby(BIN)])     # stratified subsample by binder
+                    tr = tr_full.loc[idx]
+                else:
+                    tr = tr_full
+                Xtr, Xte = encode(tr, te)
+                for k, est in [("CatBoost", make_model("CatBoost")), ("RF", make_model("RF")), ("GPR", gpr())]:
+                    p = est.fit(Xtr, tr.HI.to_numpy()).predict(Xte)
+                    rows.append(dict(Model=k, Fraction=frac, n_train=len(tr), Repeat=r, Fold=f, **metrics(te.HI.to_numpy(), p)))
+    return pd.DataFrame(rows)
+
+
+def noise_ceiling(d):
+    """Pooled within-condition variance of replicate pairs -> maximum attainable R² for single specimens."""
+    cond = d[CAT].astype(str).agg("|".join, axis=1)
+    grp = d.groupby(cond).HI
+    rep = grp.filter(lambda s: len(s) >= 2)
+    within = d.loc[rep.index].groupby(cond[rep.index]).HI.var(ddof=1)
+    sw2 = within.mean()                                               # pooled (equal-size pairs)
+    total = d.HI.var(ddof=1)
+    rep_scatter = d.loc[rep.index].groupby(cond[rep.index]).HI.agg(lambda s: abs(s.iloc[0] - s.iloc[1]))
+    # bootstrap CI of the ceiling over replicate conditions
+    rng = np.random.default_rng(SEED)
+    boots = [1 - rng.choice(within.values, len(within), replace=True).mean() / total for _ in range(5000)]
+    return dict(n_conditions=cond.nunique(), n_replicated_conditions=len(within), pooled_within_SD=np.sqrt(sw2),
+                total_SD=np.sqrt(total), median_abs_replicate_difference=rep_scatter.median(),
+                R2_ceiling=1 - sw2 / total, R2_ceiling_CI_low=np.percentile(boots, 2.5),
+                R2_ceiling_CI_high=np.percentile(boots, 97.5), RMSE_floor=np.sqrt(sw2))
+
+
+def permutation_test(d, n_perm=100):
+    """y-randomization: CatBoost 5-fold CV R² on the real target vs. on randomly permuted targets."""
+    enc = OneHotEncoder(sparse_output=False)
+    X = enc.fit_transform(d[CAT].astype(str)); y = d.HI.to_numpy()
+    folds = list(StratifiedKFold(5, shuffle=True, random_state=SEED).split(X, d[BIN]))
+
+    def cv_r2(yy):
+        p = np.empty_like(yy, dtype=float)
+        for itr, ite in folds:
+            p[ite] = CatBoostRegressor(loss_function="RMSE", verbose=0, random_seed=SEED, thread_count=-1).fit(X[itr], yy[itr]).predict(X[ite])
+        return 1 - ((yy - p) ** 2).sum() / ((yy - yy.mean()) ** 2).sum()
+
+    real = cv_r2(y)
+    rng = np.random.default_rng(SEED)
+    perm = np.array([cv_r2(rng.permutation(y)) for _ in range(n_perm)])
+    return dict(R2_real=real, R2_permuted_mean=perm.mean(), R2_permuted_max=perm.max(),
+                p_value=(1 + (perm >= real).sum()) / (1 + n_perm), n_permutations=n_perm)
+
+
+def ci95(x):
+    x = np.asarray(x); h = stats.t.ppf(0.975, len(x) - 1) * x.std(ddof=1) / np.sqrt(len(x))
+    return x.mean() - h, x.mean() + h
+
+
+if __name__ == "__main__":
+    d = load_data()
+    t0 = time.time()
+    res1, oof1, par1 = run_nested(d, "Specimen-level nested CV", grouped=False)
+    res2, oof2, par2 = run_nested(d, "Condition-grouped nested CV", grouped=True)
+    res = pd.concat([res1, res2]); oof = pd.concat([oof1, oof2]); par = pd.concat([par1, par2])
+    res.to_pickle(OUT / "nested_cv.pkl"); oof.to_pickle(OUT / "nested_oof.pkl")
+
+    g = res.groupby(["Setting", "Model"])[["R2", "RMSE", "MAE"]]
+    summ = g.mean().add_suffix("_mean").join(g.std().add_suffix("_StD")).reset_index()
+    ci = res.groupby(["Setting", "Model"]).R2.apply(ci95)
+    summ["R2_CI95_low"] = [ci[(s, m)][0] for s, m in zip(summ.Setting, summ.Model)]
+    summ["R2_CI95_high"] = [ci[(s, m)][1] for s, m in zip(summ.Setting, summ.Model)]
+    summ = summ.round(3).sort_values(["Setting", "R2_mean"], ascending=[True, False])
+
+    tests = []
+    for s in res.Setting.unique():
+        r2 = lambda m: res[(res.Setting == s) & (res.Model == m)].sort_values(["Repeat", "Fold"]).R2.to_numpy()
+        for m in MODELS:
+            a, b = r2(m + " (tuned)"), r2(m + " (default)")
+            tests.append(dict(Setting=s, Comparison=f"{m}: tuned vs default", dR2=(a - b).mean(), p=wilcoxon(a, b).pvalue))
+        best = summ[summ.Setting == s].iloc[0].Model
+        for m in res.Model.unique():
+            if m != best:
+                a, b = r2(best), r2(m)
+                tests.append(dict(Setting=s, Comparison=f"{best} vs {m}", dR2=(a - b).mean(), p=wilcoxon(a, b).pvalue))
+    tests = pd.DataFrame(tests).round(4)
+    print("\n", summ.to_string(index=False)); print("\n", tests.to_string(index=False))
+    print(f"nested CV time: {(time.time() - t0) / 60:.1f} min", flush=True)
+
+    lc = learning_curve(d)
+    lcs = lc.groupby(["Model", "Fraction"]).agg(n_train=("n_train", "mean"), R2_mean=("R2", "mean"), R2_sd=("R2", "std"),
+                                                 MAE_mean=("MAE", "mean")).round(3).reset_index()
+    nc = noise_ceiling(d); pt = permutation_test(d)
+    print("\n", lcs.to_string(index=False)); print("\nnoise ceiling:", {k: round(v, 3) for k, v in nc.items()})
+    print("permutation test:", {k: round(v, 4) for k, v in pt.items()})
+
+    with pd.ExcelWriter(OUT / "Extended_Analysis_Results.xlsx") as w:
+        summ.to_excel(w, sheet_name="Nested_CV_summary", index=False)
+        tests.to_excel(w, sheet_name="Paired_Wilcoxon", index=False)
+        par.to_excel(w, sheet_name="Selected_hyperparameters", index=False)
+        lcs.to_excel(w, sheet_name="Learning_curves", index=False)
+        pd.DataFrame([nc]).round(4).to_excel(w, sheet_name="Noise_ceiling", index=False)
+        pd.DataFrame([pt]).round(4).to_excel(w, sheet_name="Permutation_test", index=False)
+        res.to_excel(w, sheet_name="Per_fold", index=False)
+    lc.to_pickle(OUT / "learning_curve.pkl")
+    print("done", flush=True)
+
+
+####################################################################################################
+# FILE 3: extended_figures.py  (Fig. 7 model comparison, Fig. 12 learning curves)
+####################################################################################################
+
+"""Figures for the extended analysis: Fig. 7 (all models, nested CV, 95% CI) and Fig. 12 (learning curves)."""
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+
+from healing_paper_code import OUT
+
+plt.rcParams.update({"font.family": "Times New Roman", "font.size": 10})
+x = pd.read_excel(OUT / "Extended_Analysis_Results.xlsx", sheet_name="Nested_CV_summary")
+base = pd.read_excel(OUT / "Tables2_3_model_results.xlsx", sheet_name="Summary_mean_StD")
+ci = lambda m, s: (m - 2.064 * s / 5, m + 2.064 * s / 5)            # t(0.975, 24) * SD / sqrt(25)
+
+ORDER = ["CatBoost (default)", "CatBoost (tuned)", "LightGBM (tuned)", "XGBoost (tuned)", "RF (default)", "RF (tuned)",
+         "GPR", "XGBoost (default)", "SVR (tuned)", "LightGBM (default)", "Ridge regression", "Linear regression", "Binder mean"]
+COLOR = {"CatBoost": "#eb6a2b", "LightGBM": "#1aa391", "XGBoost": "#8a5cc9", "RF": "#2a78d6", "GPR": "#c2185b",
+         "SVR": "#6d4c41", "Ridge": "#9e9e9e", "Linear": "#9e9e9e", "Binder": "#9e9e9e"}
+fig, axs = plt.subplots(1, 2, figsize=(12, 5.2), sharey=True)
+for a, (setting, bset, title) in zip(axs, [("Specimen-level nested CV", "Specimen-level CV, real specimens", "(a) Specimen-level CV"),
+                                            ("Condition-grouped nested CV", "Condition-grouped CV, real specimens", "(b) Condition-grouped CV")]):
+    vals = []
+    for m in ORDER:
+        r = x[(x.Setting == setting) & (x.Model == m)]
+        if r.empty:
+            r = base[(base.Setting == bset) & (base.Model == m)]
+            mu, sd = r.R2_mean.iloc[0], r.R2_StD.iloc[0]
+        else:
+            mu, sd = r.R2_mean.iloc[0], r.R2_StD.iloc[0]
+        lo, hi = ci(mu, sd)
+        vals.append((m, mu, lo, hi))
+    y = np.arange(len(vals))[::-1]
+    for yy, (m, mu, lo, hi) in zip(y, vals):
+        c = COLOR[m.split(" ")[0]]
+        a.barh(yy, mu, color=c, alpha=0.85, edgecolor="k", lw=0.5)
+        a.errorbar(mu, yy, xerr=[[mu - lo], [hi - mu]], fmt="none", ecolor="k", capsize=3, lw=0.8)
+        a.text(max(hi, 0) + 0.01, yy, f"{mu:.3f}", va="center", fontsize=8)
+    a.set_yticks(y); a.set_yticklabels([v[0] for v in vals]); a.set_xlim(0, 1.0)
+    a.set_xlabel("R² (mean and 95% CI over 25 outer folds)"); a.set_title(title, fontsize=11)
+    a.axvline(vals[0][1], color="#eb6a2b", ls=":", lw=1)
+plt.tight_layout(); plt.savefig(OUT / "Fig07_model_comparison.png", dpi=300); plt.close()
+
+lc = pd.read_pickle(OUT / "learning_curve.pkl")
+nc = pd.read_excel(OUT / "Extended_Analysis_Results.xlsx", sheet_name="Noise_ceiling").iloc[0]
+fig, ax = plt.subplots(figsize=(6.4, 4.4))
+for m, c, mk in [("CatBoost", "#eb6a2b", "o"), ("RF", "#2a78d6", "s"), ("GPR", "#c2185b", "^")]:
+    g = lc[lc.Model == m].groupby("Fraction").agg(n=("n_train", "mean"), mu=("R2", "mean"), sd=("R2", "std"))
+    ax.plot(g.n, g.mu, marker=mk, color=c, label=m)
+    ax.fill_between(g.n, g.mu - 2.064 * g.sd / 5, g.mu + 2.064 * g.sd / 5, color=c, alpha=0.12)
+ax.axhline(nc.R2_ceiling, color="k", ls="--", lw=1)
+ax.axhspan(nc.R2_ceiling_CI_low, nc.R2_ceiling_CI_high, color="k", alpha=0.08)
+ax.text(28, nc.R2_ceiling + 0.008, f"replicate noise ceiling R² = {nc.R2_ceiling:.3f}", fontsize=9)
+ax.set_xlabel("Number of training specimens"); ax.set_ylabel("Cross-validated R² (test folds)")
+ax.set_ylim(0.5, 1.02); ax.legend(loc="lower right"); ax.grid(alpha=0.3)
+plt.tight_layout(); plt.savefig(OUT / "Fig12_learning_curves.png", dpi=300); plt.close()
+print("ok")
